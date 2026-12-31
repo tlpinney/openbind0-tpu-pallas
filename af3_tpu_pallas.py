@@ -413,6 +413,25 @@ def _pallas_transition_call(self, act, broadcast_dim=0):
     return hm.Linear(num_channels, initializer=self.global_config.final_init, name="transition2")(c)
 
 
+def _int8_trimul_contract(a3, b3, equation):
+    """Dynamic per-channel (C, 1, 1) symmetric INT8 TriMul contraction."""
+    a_f32 = a3.astype(jnp.float32)
+    b_f32 = b3.astype(jnp.float32)
+    sa = jnp.maximum(jnp.max(jnp.abs(a_f32), axis=(1, 2), keepdims=True), 1e-6) / 127.0
+    sb = jnp.maximum(jnp.max(jnp.abs(b_f32), axis=(1, 2), keepdims=True), 1e-6) / 127.0
+    aq = jnp.clip(jnp.round(a_f32 / sa), -127.0, 127.0).astype(jnp.int8)
+    bq = jnp.clip(jnp.round(b_f32 / sb), -127.0, 127.0).astype(jnp.int8)
+    if equation == "cik,cjk->cij":
+        c_i32 = jax.lax.dot_general(
+            aq, bq, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.int32
+        )
+    else:
+        c_i32 = jax.lax.dot_general(
+            bq, aq, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.int32
+        )
+    return c_i32.astype(jnp.float32) * (sa * sb)
+
+
 def _pallas_trimul_fused_128(input_act, mask_2d, w_all, w_out, cn_scale, cn_offset, equation):
     """Fused Pallas VMEM TriMul (Pre -> INT8 MXU -> Post) for C=128, L*L % 4096 == 0."""
     L = input_act.shape[0]
@@ -451,18 +470,10 @@ def _pallas_trimul_fused_128(input_act, mask_2d, w_all, w_out, cn_scale, cn_offs
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(x2d, m2d, w_all)
 
-    # Dynamic per-tensor INT8 MXU contraction (2x TOPS vs BF16)
+    # Dynamic per-channel INT8 MXU contraction (2x TOPS vs BF16)
     a3 = a_bf.reshape(128, L, L)
     b3 = b_bf.reshape(128, L, L)
-    sa = jnp.maximum(jnp.max(jnp.abs(a3.astype(jnp.float32))), 1e-6) / 127.0
-    sb = jnp.maximum(jnp.max(jnp.abs(b3.astype(jnp.float32))), 1e-6) / 127.0
-    aq = jnp.round(a3.astype(jnp.float32) / sa).astype(jnp.int8)
-    bq = jnp.round(b3.astype(jnp.float32) / sb).astype(jnp.int8)
-    if equation == "cik,cjk->cij":
-        c_i32 = jax.lax.dot_general(aq, bq, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.int32)
-    else:
-        c_i32 = jax.lax.dot_general(bq, aq, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.int32)
-    c2d = (c_i32.astype(jnp.float32) * (sa * sb)).astype(jnp.bfloat16).reshape(128, N2)
+    c2d = _int8_trimul_contract(a3, b3, equation).astype(jnp.bfloat16).reshape(128, N2)
 
     cs_2d = jnp.broadcast_to(cn_scale.astype(jnp.float32)[None, :], (8, 128))
     co_2d = jnp.broadcast_to(cn_offset.astype(jnp.float32)[None, :], (8, 128))
@@ -547,19 +558,7 @@ def _pallas_trimul_call(self, act, mask):
     a, b = jnp.squeeze(a, axis=1), jnp.squeeze(b, axis=1)
 
     HOOK_COUNTS["int8_trimul"] += 1
-    sa = jnp.maximum(jnp.max(jnp.abs(a.astype(jnp.float32))), 1e-6) / 127.0
-    sb = jnp.maximum(jnp.max(jnp.abs(b.astype(jnp.float32))), 1e-6) / 127.0
-    aq = jnp.round(a.astype(jnp.float32) / sa).astype(jnp.int8)
-    bq = jnp.round(b.astype(jnp.float32) / sb).astype(jnp.int8)
-    if equation == "cik,cjk->cij":
-        c_i32 = jax.lax.dot_general(
-            aq, bq, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.int32
-        )
-    else:
-        c_i32 = jax.lax.dot_general(
-            bq, aq, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.int32
-        )
-    act = (c_i32.astype(jnp.float32) * (sa * sb)).astype(a.dtype)
+    act = _int8_trimul_contract(a, b, equation).astype(a.dtype)
 
     act = hm.LayerNorm(name="center_norm", axis=0, param_axis=0)(act)
     act = jnp.transpose(act, (1, 2, 0))
@@ -900,12 +899,14 @@ def _pallas_cross_att_transformer_call(
 
 
 def _compact_q2k(q2k, S):
-    """Slice GatherInfo queries_to_keys to first S active subsets with safe index clamp."""
+    """Slice GatherInfo queries_to_keys to first S active subsets and mask out-of-range indices."""
     max_idx = S * 32 - 1
-    idxs = jnp.minimum(q2k.gather_idxs[:S], max_idx)
+    raw_idxs = q2k.gather_idxs[:S]
+    in_range = (raw_idxs >= 0) & (raw_idxs <= max_idx)
+    idxs = jnp.minimum(raw_idxs, max_idx)
     return atom_layout.GatherInfo(
         gather_idxs=idxs,
-        gather_mask=q2k.gather_mask[:S],
+        gather_mask=q2k.gather_mask[:S] & in_range,
         input_shape=jnp.array((S, 32)),
     )
 
@@ -1090,6 +1091,16 @@ def _pallas_diffusion_head_call(
                 only_pair_logits=True,
             )
             return single_cond_base.astype(jnp.bfloat16), static_enc, all_pair_logits, enc_pair_logits, dec_pair_logits
+
+    if precomputed is None:
+        return _ORIG_DIFF_HEAD_CALL(
+            self,
+            positions_noisy=positions_noisy,
+            noise_level=noise_level,
+            batch=batch,
+            embeddings=embeddings,
+            use_conditioning=use_conditioning,
+        )
 
     HOOK_COUNTS["hoisted_v6_step"] += 1
     single_cond_base, static_enc, all_pair_logits, enc_pair_logits, dec_pair_logits = precomputed

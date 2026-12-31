@@ -43,6 +43,13 @@ def _install_stubs():
 
             def __getitem__(self, idx):
                 if isinstance(idx, slice):
+                    if len(self.shape) == 2:
+                        rows, cols = self.shape
+                        row_indices = range(*idx.indices(rows))
+                        out = []
+                        for r in row_indices:
+                            out.extend(self._data[r * cols : (r + 1) * cols])
+                        return _FakeArray(out, (len(row_indices), cols), self.dtype)
                     sub = self._data[idx]
                     return _FakeArray(sub, (len(sub),), self.dtype)
                 if isinstance(idx, _FakeArray):
@@ -66,6 +73,15 @@ def _install_stubs():
             def __gt__(self, other):
                 return _FakeArray([1 if a > other else 0 for a in self._data], self.shape, "bool")
 
+            def __ge__(self, other):
+                return _FakeArray([1 if a >= other else 0 for a in self._data], self.shape, "bool")
+
+            def __le__(self, other):
+                return _FakeArray([1 if a <= other else 0 for a in self._data], self.shape, "bool")
+
+            def __and__(self, other):
+                return _FakeArray([bool(a) and bool(b) for a, b in zip(self._data, other._data)], self.shape, "bool")
+
             def tolist(self):
                 if len(self.shape) == 2:
                     r, c = self.shape
@@ -85,7 +101,16 @@ def _install_stubs():
         np_stub.mean = lambda xs: sum(xs) / len(xs)
         np_stub.arange = lambda n: _FakeArray(range(n), (n,), "int32")
         np_stub.minimum = lambda a, b: _FakeArray([min(x, b) for x in a._data], a.shape, a.dtype)
-        np_stub.asarray = lambda x, dtype=None: x if isinstance(x, _FakeArray) else _FakeArray(x if isinstance(x, (list, tuple)) else [x], dtype=dtype)
+        def _asarray(x, dtype=None):
+            if isinstance(x, _FakeArray):
+                return x
+            if isinstance(x, (list, tuple)) and x and isinstance(x[0], (list, tuple)):
+                rows, cols = len(x), len(x[0])
+                flat = [v for row in x for v in row]
+                return _FakeArray(flat, (rows, cols), dtype=dtype)
+            return _FakeArray(x if isinstance(x, (list, tuple)) else [x], dtype=dtype)
+
+        np_stub.asarray = _asarray
 
         def _frombuffer(buf, dtype):
             if dtype == "int8":
@@ -109,6 +134,8 @@ def _install_stubs():
         jnp_stub.int8 = "int8"
         jnp_stub.int32 = "int32"
         jnp_stub.asarray = lambda x, dtype=None: x
+        jnp_stub.array = lambda x, dtype=None: x
+        jnp_stub.minimum = sys.modules["numpy"].minimum
         jax_stub.numpy = jnp_stub
         jax_stub.devices = lambda: ["FakeTPU:0"]
         jax_stub.block_until_ready = lambda x: x
@@ -185,6 +212,11 @@ def _install_stubs():
         sys.modules["alphafold3.model.network"].modules = sys.modules["alphafold3.model.network.modules"]
         sys.modules["alphafold3.model.network"].noise_level_embeddings = sys.modules["alphafold3.model.network.noise_level_embeddings"]
 
+        sys.modules["alphafold3.model.atom_layout.atom_layout"].GatherInfo = (
+            lambda gather_idxs, gather_mask, input_shape: types.SimpleNamespace(
+                gather_idxs=gather_idxs, gather_mask=gather_mask, input_shape=input_shape
+            )
+        )
         sys.modules["alphafold3.model.model"].Model = type("Model", (), {"_sample_diffusion": lambda self, *a, **k: None})
         sys.modules["alphafold3.model.components.utils"].remove_invalidly_typed_feats = lambda b: b
         dh = sys.modules["alphafold3.model.network.diffusion_head"]
@@ -399,6 +431,46 @@ class TestOpenBind0TPU(unittest.TestCase):
         )
         self.assertIsNone(af3_tpu_pallas.compute_active_atom_subsets({"pred_dense_atom_mask": [0, 0]}))
         self.assertIsNone(af3_tpu_pallas.compute_active_atom_subsets({}))
+
+    def test_compact_q2k_masks_clamped_out_of_range_indices(self):
+        # S=2 -> max valid atom index is 63. Indices > 63 are clamped to 63 and masked False.
+        np = sys.modules["numpy"]
+        raw_idxs = np.asarray([[0, 63, 70, -1], [10, 64, 95, 31], [1, 2, 3, 4]])
+        raw_mask = np.asarray([[True, True, True, True], [True, True, False, True], [True, True, True, True]])
+        q2k = types.SimpleNamespace(gather_idxs=raw_idxs, gather_mask=raw_mask)
+        compacted = af3_tpu_pallas._compact_q2k(q2k, S=2)
+        self.assertEqual(compacted.gather_idxs.tolist(), [[0, 63, 63, -1], [10, 63, 63, 31]])
+        self.assertEqual(
+            [[bool(v) for v in row] for row in compacted.gather_mask.tolist()],
+            [[True, True, False, False], [True, False, False, True]],
+        )
+
+    def test_diffusion_head_precomputed_none_falls_back_to_orig(self):
+        calls = []
+        orig = af3_tpu_pallas._ORIG_DIFF_HEAD_CALL
+
+        def _fake_orig(self_obj, **kwargs):
+            calls.append(kwargs)
+            return "orig_result"
+
+        af3_tpu_pallas._ORIG_DIFF_HEAD_CALL = _fake_orig
+        try:
+            out = af3_tpu_pallas._pallas_diffusion_head_call(
+                object(),
+                positions_noisy="pos",
+                noise_level="sig",
+                batch="batch",
+                embeddings="emb",
+                use_conditioning=True,
+                precomputed=None,
+                only_hoist=False,
+            )
+            self.assertEqual(out, "orig_result")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["positions_noisy"], "pos")
+            self.assertTrue(calls[0]["use_conditioning"])
+        finally:
+            af3_tpu_pallas._ORIG_DIFF_HEAD_CALL = orig
 
 
 if __name__ == "__main__":
