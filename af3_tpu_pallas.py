@@ -282,13 +282,59 @@ def _pallas_glu(x, weights, activation=jax.nn.swish, precision=None, **kwargs):
     return (activation(a) * b).astype(x.dtype).reshape(orig_shape + (H_mid,))
 
 
-def _pallas_swiglu_w2(x, w1a, w1b, w2):
+def _ln_t(xt, gcol, bcol, eps=1e-5):
+    """Channel-first [C, N] LayerNorm in FP32 via TPU sublane (axis=0) reductions."""
+    mean = jnp.mean(xt, axis=0, keepdims=True)
+    cen = xt - mean
+    rstd = jax.lax.rsqrt(jnp.mean(cen * cen, axis=0, keepdims=True) + eps)
+    return cen * rstd * gcol + bcol
+
+
+def _pallas_swiglu_w2(x, w1a, w1b, w2, ln_scale=None, ln_offset=None, interpret=False):
     orig_shape = x.shape[:-1]
     C = x.shape[-1]
     H_mid = w1a.shape[-1]
     M = int(np.prod(orig_shape))
-    BM = 4096 if M % 4096 == 0 else (1024 if M % 1024 == 0 else (256 if M % 256 == 0 else 128))
     x2d = x.reshape(M, C).astype(jnp.bfloat16)
+
+    if ln_scale is not None and ln_offset is not None:
+        # BM=2048 keeps peak VMEM well under v6e's 32 MiB budget (~13.5 MiB for C=128, H_mid=512)
+        # while saturating the 256x256 MXU (8x tile width).
+        BM = 2048 if M % 2048 == 0 else (1024 if M % 1024 == 0 else (256 if M % 256 == 0 else 128))
+        w1at_bf = w1a.T.astype(jnp.bfloat16)
+        w1bt_bf = w1b.T.astype(jnp.bfloat16)
+        w2t_bf = w2.T.astype(jnp.bfloat16)
+        gcol = ln_scale.astype(jnp.float32).reshape(C, 1)
+        bcol = ln_offset.astype(jnp.float32).reshape(C, 1)
+
+        def trans_ln_k(x_ref, gcol_ref, bcol_ref, w1at_ref, w1bt_ref, w2t_ref, y_ref):
+            xt = x_ref[...].astype(jnp.float32).T
+            xn = _ln_t(xt, gcol_ref[...], bcol_ref[...], 1e-5).astype(jnp.bfloat16)
+            a = jax.lax.dot(w1at_ref[...], xn, preferred_element_type=jnp.float32)
+            b = jax.lax.dot(w1bt_ref[...], xn, preferred_element_type=jnp.float32)
+            sw = (jax.nn.silu(a) * b).astype(jnp.bfloat16)
+            outt = jax.lax.dot(w2t_ref[...], sw, preferred_element_type=jnp.float32)
+            y_ref[...] = outt.astype(jnp.bfloat16).T
+
+        out2d = pl.pallas_call(
+            trans_ln_k,
+            out_shape=jax.ShapeDtypeStruct((M, C), jnp.bfloat16),
+            grid=(M // BM,),
+            in_specs=[
+                pl.BlockSpec((BM, C), lambda i: (i, 0)),
+                pl.BlockSpec((C, 1), lambda i: (0, 0)),
+                pl.BlockSpec((C, 1), lambda i: (0, 0)),
+                pl.BlockSpec((H_mid, C), lambda i: (0, 0)),
+                pl.BlockSpec((H_mid, C), lambda i: (0, 0)),
+                pl.BlockSpec((C, H_mid), lambda i: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((BM, C), lambda i: (i, 0)),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            interpret=interpret,
+        )(x2d, gcol, bcol, w1at_bf, w1bt_bf, w2t_bf)
+        return out2d.reshape(orig_shape + (C,))
+
+    BM = 4096 if M % 4096 == 0 else (1024 if M % 1024 == 0 else (256 if M % 256 == 0 else 128))
     w1a_bf = w1a.astype(jnp.bfloat16)
     w1b_bf = w1b.astype(jnp.bfloat16)
     w2_bf = w2.astype(jnp.bfloat16)
@@ -314,6 +360,7 @@ def _pallas_swiglu_w2(x, w1a, w1b, w2):
         ],
         out_specs=pl.BlockSpec((BM, C), lambda i: (i, 0)),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
     )(x2d, w1a_bf, w1b_bf, w2_bf)
     return out2d.reshape(orig_shape + (C,))
 
@@ -388,7 +435,6 @@ def _pallas_dpa(q, k, v, mask=None, bias=None, **kwargs):
 def _pallas_transition_call(self, act, broadcast_dim=0):
     num_channels = act.shape[-1]
     num_intermediate = int(num_channels * self.config.num_intermediate_factor)
-    act = hm.LayerNorm(name="input_layer_norm")(act)
     M = int(np.prod(act.shape[:-1]))
     if num_channels % 128 == 0 and num_intermediate % 128 == 0 and M >= 4096 and M % 4096 == 0:
         w1, b1 = hm.haiku_linear_get_params(
@@ -402,9 +448,15 @@ def _pallas_transition_call(self, act, broadcast_dim=0):
             name="transition2",
         )
         if b1 is None and b2 is None:
+            with hk.experimental.name_scope("input_layer_norm"):
+                ln_scale = hk.get_parameter("scale", (num_channels,), dtype=jnp.float32, init=jnp.ones)
+                ln_offset = hk.get_parameter("offset", (num_channels,), dtype=jnp.float32, init=jnp.zeros)
             HOOK_COUNTS["pallas_trans"] += 1
             w1r = jnp.reshape(w1, (num_channels, 2, num_intermediate))
-            return _pallas_swiglu_w2(act, w1r[:, 0, :], w1r[:, 1, :], w2).astype(act.dtype)
+            return _pallas_swiglu_w2(
+                act, w1r[:, 0, :], w1r[:, 1, :], w2, ln_scale=ln_scale, ln_offset=ln_offset
+            ).astype(act.dtype)
+    act = hm.LayerNorm(name="input_layer_norm")(act)
     w1, _ = hm.haiku_linear_get_params(
         act, num_output=num_intermediate * 2, initializer="relu", name="transition1"
     )
@@ -413,43 +465,92 @@ def _pallas_transition_call(self, act, broadcast_dim=0):
     return hm.Linear(num_channels, initializer=self.global_config.final_init, name="transition2")(c)
 
 
-def _pallas_trimul_fused_128(input_act, mask_2d, w_all, w_out, cn_scale, cn_offset, equation):
-    """Fused Pallas VMEM TriMul (Pre -> INT8 MXU -> Post) for C=128, L*L % 4096 == 0."""
+def _pallas_trimul_fused_128(
+    input_act,
+    mask_2d,
+    w_all,
+    w_out,
+    cn_scale,
+    cn_offset,
+    equation,
+    ln_scale=None,
+    ln_offset=None,
+    interpret=False,
+):
+    """Fused Pallas VMEM TriMul (sublane-LN Pre -> INT8 MXU -> sublane-LN Post) for C=128, L*L % 4096 == 0."""
     L = input_act.shape[0]
     N2 = L * L
-    BN = 4096
+    BN = 2048
     x2d = input_act.reshape(N2, 128).astype(jnp.bfloat16)
-    m2d = jnp.broadcast_to(mask_2d.reshape(N2, 1).astype(jnp.bfloat16), (N2, 128))
+    m_row = mask_2d.reshape(1, N2).astype(jnp.float32)
+    w_all_t = w_all.T.astype(jnp.bfloat16)
 
-    def pre_k(x_ref, m_ref, wall_ref, a_ref, b_ref, og_ref):
-        p5 = jax.lax.dot(x_ref[...], wall_ref[...], preferred_element_type=jnp.float32)
-        mf = m_ref[...].astype(jnp.float32)
-        a = p5[:, 0:128] * jax.nn.sigmoid(p5[:, 128:256]) * mf
-        b = p5[:, 256:384] * jax.nn.sigmoid(p5[:, 384:512]) * mf
-        a_ref[...] = a.T.astype(jnp.bfloat16)
-        b_ref[...] = b.T.astype(jnp.bfloat16)
-        og_ref[...] = jax.nn.sigmoid(p5[:, 512:640]).astype(jnp.bfloat16)
+    if ln_scale is not None and ln_offset is not None:
+        ls_col = ln_scale.astype(jnp.float32).reshape(128, 1)
+        lo_col = ln_offset.astype(jnp.float32).reshape(128, 1)
 
-    a_bf, b_bf, og_bf = pl.pallas_call(
-        pre_k,
-        out_shape=(
-            jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
-            jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
-            jax.ShapeDtypeStruct((N2, 128), jnp.bfloat16),
-        ),
-        grid=(N2 // BN,),
-        in_specs=[
-            pl.BlockSpec((BN, 128), lambda i: (i, 0)),
-            pl.BlockSpec((BN, 128), lambda i: (i, 0)),
-            pl.BlockSpec((128, 640), lambda i: (0, 0)),
-        ],
-        out_specs=(
-            pl.BlockSpec((128, BN), lambda i: (0, i)),
-            pl.BlockSpec((128, BN), lambda i: (0, i)),
-            pl.BlockSpec((BN, 128), lambda i: (i, 0)),
-        ),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(x2d, m2d, w_all)
+        def pre_ln_k(x_ref, m_ref, wall_t_ref, ls_ref, lo_ref, a_ref, b_ref, og_ref):
+            xt = x_ref[...].astype(jnp.float32).T
+            xn = _ln_t(xt, ls_ref[...], lo_ref[...], 1e-5).astype(jnp.bfloat16)
+            p5 = jax.lax.dot(wall_t_ref[...], xn, preferred_element_type=jnp.float32)
+            mf = m_ref[...].astype(jnp.float32)
+            a_ref[...] = (p5[0:128, :] * jax.nn.sigmoid(p5[128:256, :]) * mf).astype(jnp.bfloat16)
+            b_ref[...] = (p5[256:384, :] * jax.nn.sigmoid(p5[384:512, :]) * mf).astype(jnp.bfloat16)
+            og_ref[...] = jax.nn.sigmoid(p5[512:640, :]).astype(jnp.bfloat16)
+
+        a_bf, b_bf, og_bf = pl.pallas_call(
+            pre_ln_k,
+            out_shape=(
+                jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
+                jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
+                jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
+            ),
+            grid=(N2 // BN,),
+            in_specs=[
+                pl.BlockSpec((BN, 128), lambda i: (i, 0)),
+                pl.BlockSpec((1, BN), lambda i: (0, i)),
+                pl.BlockSpec((640, 128), lambda i: (0, 0)),
+                pl.BlockSpec((128, 1), lambda i: (0, 0)),
+                pl.BlockSpec((128, 1), lambda i: (0, 0)),
+            ],
+            out_specs=(
+                pl.BlockSpec((128, BN), lambda i: (0, i)),
+                pl.BlockSpec((128, BN), lambda i: (0, i)),
+                pl.BlockSpec((128, BN), lambda i: (0, i)),
+            ),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            interpret=interpret,
+        )(x2d, m_row, w_all_t, ls_col, lo_col)
+    else:
+        def pre_k(x_ref, m_ref, wall_t_ref, a_ref, b_ref, og_ref):
+            xn = x_ref[...].T
+            p5 = jax.lax.dot(wall_t_ref[...], xn, preferred_element_type=jnp.float32)
+            mf = m_ref[...].astype(jnp.float32)
+            a_ref[...] = (p5[0:128, :] * jax.nn.sigmoid(p5[128:256, :]) * mf).astype(jnp.bfloat16)
+            b_ref[...] = (p5[256:384, :] * jax.nn.sigmoid(p5[384:512, :]) * mf).astype(jnp.bfloat16)
+            og_ref[...] = jax.nn.sigmoid(p5[512:640, :]).astype(jnp.bfloat16)
+
+        a_bf, b_bf, og_bf = pl.pallas_call(
+            pre_k,
+            out_shape=(
+                jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
+                jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
+                jax.ShapeDtypeStruct((128, N2), jnp.bfloat16),
+            ),
+            grid=(N2 // BN,),
+            in_specs=[
+                pl.BlockSpec((BN, 128), lambda i: (i, 0)),
+                pl.BlockSpec((1, BN), lambda i: (0, i)),
+                pl.BlockSpec((640, 128), lambda i: (0, 0)),
+            ],
+            out_specs=(
+                pl.BlockSpec((128, BN), lambda i: (0, i)),
+                pl.BlockSpec((128, BN), lambda i: (0, i)),
+                pl.BlockSpec((128, BN), lambda i: (0, i)),
+            ),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            interpret=interpret,
+        )(x2d, m_row, w_all_t)
 
     # Dynamic per-tensor INT8 MXU contraction (2x TOPS vs BF16)
     a3 = a_bf.reshape(128, L, L)
@@ -464,16 +565,15 @@ def _pallas_trimul_fused_128(input_act, mask_2d, w_all, w_out, cn_scale, cn_offs
         c_i32 = jax.lax.dot_general(bq, aq, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.int32)
     c2d = (c_i32.astype(jnp.float32) * (sa * sb)).astype(jnp.bfloat16).reshape(128, N2)
 
-    cs_2d = jnp.broadcast_to(cn_scale.astype(jnp.float32)[None, :], (8, 128))
-    co_2d = jnp.broadcast_to(cn_offset.astype(jnp.float32)[None, :], (8, 128))
+    w_out_t = w_out.T.astype(jnp.bfloat16)
+    cs_col = cn_scale.astype(jnp.float32).reshape(128, 1)
+    co_col = cn_offset.astype(jnp.float32).reshape(128, 1)
 
-    def post_k(c_ref, og_ref, wout_ref, cs_ref, co_ref, y_ref):
-        cf = c_ref[...].T.astype(jnp.float32)
-        mu = jnp.mean(cf, axis=-1, keepdims=True)
-        var = jnp.mean((cf - mu) ** 2, axis=-1, keepdims=True)
-        cn = (cf - mu) * jax.lax.rsqrt(var + 1e-5) * cs_ref[0:1, :] + co_ref[0:1, :]
-        out = jax.lax.dot(cn.astype(jnp.bfloat16), wout_ref[...], preferred_element_type=jnp.float32)
-        y_ref[...] = (out * og_ref[...].astype(jnp.float32)).astype(jnp.bfloat16)
+    def post_k(c_ref, og_ref, wout_t_ref, cs_ref, co_ref, y_ref):
+        cf = c_ref[...].astype(jnp.float32)
+        cn = _ln_t(cf, cs_ref[...], co_ref[...], 1e-5).astype(jnp.bfloat16)
+        out = jax.lax.dot(wout_t_ref[...], cn, preferred_element_type=jnp.float32)
+        y_ref[...] = (out * og_ref[...].astype(jnp.float32)).astype(jnp.bfloat16).T
 
     y2d = pl.pallas_call(
         post_k,
@@ -481,14 +581,15 @@ def _pallas_trimul_fused_128(input_act, mask_2d, w_all, w_out, cn_scale, cn_offs
         grid=(N2 // BN,),
         in_specs=[
             pl.BlockSpec((128, BN), lambda i: (0, i)),
-            pl.BlockSpec((BN, 128), lambda i: (i, 0)),
+            pl.BlockSpec((128, BN), lambda i: (0, i)),
             pl.BlockSpec((128, 128), lambda i: (0, 0)),
-            pl.BlockSpec((8, 128), lambda i: (0, 0)),
-            pl.BlockSpec((8, 128), lambda i: (0, 0)),
+            pl.BlockSpec((128, 1), lambda i: (0, 0)),
+            pl.BlockSpec((128, 1), lambda i: (0, 0)),
         ],
         out_specs=pl.BlockSpec((BN, 128), lambda i: (i, 0)),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(c2d, og_bf, w_out, cs_2d, co_2d)
+        interpret=interpret,
+    )(c2d, og_bf, w_out_t, cs_col, co_col)
     return y2d.reshape(L, L, 128).astype(input_act.dtype)
 
 
@@ -499,25 +600,24 @@ def _pallas_trimul_call(self, act, mask):
         "kjc,kic->ijc": "ckj,cki->cij",
     }[self.config.equation]
 
-    act = hm.LayerNorm(name="left_norm_input")(act)
-    input_act = act
-
-    weights_projection, b_proj = hm.haiku_linear_get_params(
-        act, num_output=num_channels * 2, name="projection"
-    )
-    weights_gate, b_gate = hm.haiku_linear_get_params(
-        act, num_output=num_channels * 2, initializer=self.global_config.final_init, name="gate"
-    )
-
     N2 = act.shape[0] * act.shape[1]
-    if num_channels == 128 and N2 >= 4096 and N2 % 4096 == 0 and b_proj is None and b_gate is None:
+    if num_channels == 128 and N2 >= 4096 and N2 % 4096 == 0:
+        weights_projection, b_proj = hm.haiku_linear_get_params(
+            act, num_output=num_channels * 2, name="projection"
+        )
+        weights_gate, b_gate = hm.haiku_linear_get_params(
+            act, num_output=num_channels * 2, initializer=self.global_config.final_init, name="gate"
+        )
         w_out, b_out = hm.haiku_linear_get_params(
             act, num_output=128, initializer=self.global_config.final_init, name="output_projection"
         )
         w_og, b_og = hm.haiku_linear_get_params(
-            input_act, num_output=128, initializer="zeros", name="gating_linear"
+            act, num_output=128, initializer="zeros", name="gating_linear"
         )
-        if b_out is None and b_og is None:
+        if b_proj is None and b_gate is None and b_out is None and b_og is None:
+            with hk.experimental.name_scope("left_norm_input"):
+                ln_scale = hk.get_parameter("scale", (128,), dtype=jnp.float32, init=jnp.ones)
+                ln_offset = hk.get_parameter("offset", (128,), dtype=jnp.float32, init=jnp.zeros)
             with hk.experimental.name_scope("center_norm"):
                 cn_scale = hk.get_parameter("scale", (128,), dtype=jnp.float32, init=jnp.ones)
                 cn_offset = hk.get_parameter("offset", (128,), dtype=jnp.float32, init=jnp.zeros)
@@ -533,8 +633,25 @@ def _pallas_trimul_call(self, act, mask):
                 axis=-1,
             ).astype(jnp.bfloat16)
             return _pallas_trimul_fused_128(
-                input_act, mask, w_all, w_out.astype(jnp.bfloat16), cn_scale, cn_offset, equation
+                act,
+                mask,
+                w_all,
+                w_out.astype(jnp.bfloat16),
+                cn_scale,
+                cn_offset,
+                equation,
+                ln_scale=ln_scale,
+                ln_offset=ln_offset,
             )
+
+    act = hm.LayerNorm(name="left_norm_input")(act)
+    input_act = act
+    weights_projection, _ = hm.haiku_linear_get_params(
+        act, num_output=num_channels * 2, name="projection"
+    )
+    weights_gate, _ = hm.haiku_linear_get_params(
+        act, num_output=num_channels * 2, initializer=self.global_config.final_init, name="gate"
+    )
 
     mask_3d = mask[None, ...]
     weights_glu = jnp.stack([weights_gate, weights_projection], axis=1)
